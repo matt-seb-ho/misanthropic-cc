@@ -1,0 +1,186 @@
+# Claude Code + vLLM: Run Claude Code with Any Open-Source LLM
+
+Run [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (Anthropic's coding agent CLI) with **any open-source model** served by [vLLM](https://github.com/vllm-project/vllm) — completely local, no Anthropic API key needed.
+
+Claude Code provides a powerful agent framework with tool calling (Bash, Read, Write, MCP servers, etc.). This project lets you swap out the Anthropic LLM backend with any vLLM-served model while keeping all of Claude Code's agent capabilities.
+
+## How It Works
+
+```
+Claude Code CLI ──HTTP (Anthropic Messages API)──► vLLM (local) ──► Qwen3 / DeepSeek / Llama / etc.
+      │
+      ├── Bash tool
+      ├── Read/Write tools
+      ├── MCP servers (optional)
+      └── All standard Claude Code tools
+```
+
+**Key insight**: vLLM natively supports the Anthropic Messages API format. By setting `ANTHROPIC_BASE_URL` to your local vLLM server, Claude Code sends all requests locally instead of to `api.anthropic.com`. No proxy needed.
+
+## Requirements
+
+- **Claude Code CLI** (v2.0+): `npm install -g @anthropic-ai/claude-code`
+- **vLLM** (v0.6+): `pip install vllm`
+- **GPU**: Enough VRAM for your chosen model (e.g., 2x 24GB for 8B models)
+- **Model with large context**: Claude Code's system prompt is ~40K tokens. Models need ≥64K context.
+
+### Recommended Models
+
+| Model | Context | VRAM | Notes |
+|-------|:-------:|:----:|-------|
+| **Qwen3-8B** | 260K (40K native + YaRN) | 2x 16GB | Best small model — supports tool calling |
+| Qwen3-32B | 260K | 2x 40GB | Better quality, same architecture |
+| DeepSeek-V3 | 128K | 4x 40GB | Strong coding, large model |
+| Llama-3.1-70B | 128K | 4x 40GB | Good general purpose |
+
+## Quick Start
+
+### 1. Start vLLM Server
+
+```bash
+# Single GPU (if enough VRAM)
+python -m vllm.entrypoints.openai.api_server \
+    --model Qwen/Qwen3-8B \
+    --served-model-name qwen3-8b \
+    --port 30001 \
+    --enable-auto-tool-choice \
+    --tool-call-parser hermes \
+    --gpu-memory-utilization 0.95 \
+    --max-model-len 131072
+
+# Multi-GPU (recommended for 8B+ models)
+CUDA_VISIBLE_DEVICES=0,1 VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 \
+python -m vllm.entrypoints.openai.api_server \
+    --model Qwen/Qwen3-8B \
+    --served-model-name qwen3-8b \
+    --port 30001 \
+    --tensor-parallel-size 2 \
+    --enable-auto-tool-choice \
+    --tool-call-parser hermes \
+    --gpu-memory-utilization 0.95 \
+    --max-model-len 131072
+```
+
+Wait for `INFO: Application startup complete` in the logs.
+
+### 2. Run Claude Code
+
+```bash
+# One-liner
+./run.sh "Write a Python script that prints hello world"
+
+# Or manually
+ANTHROPIC_BASE_URL=http://localhost:30001 \
+ANTHROPIC_API_KEY=dummy \
+ANTHROPIC_AUTH_TOKEN=dummy \
+ANTHROPIC_DEFAULT_SONNET_MODEL=qwen3-8b \
+claude -p "Your prompt here" \
+    --model sonnet \
+    --bare \
+    --dangerously-skip-permissions
+```
+
+### 3. Interactive Mode
+
+```bash
+# Start interactive Claude Code session with local model
+./run.sh
+```
+
+## Usage
+
+### Basic Script
+
+```bash
+# Use the convenience wrapper
+./run.sh "Explain this codebase and suggest improvements"
+
+# With a specific model
+VLLM_MODEL=deepseek-v3 VLLM_PORT=30002 ./run.sh "Fix the bug in main.py"
+```
+
+### With MCP Servers
+
+Claude Code's MCP server support works unchanged:
+
+```bash
+./run.sh --mcp-config my_mcp.json "Use the database tool to query users"
+```
+
+### Programmatic (Python)
+
+```python
+from claude_code_vllm import run_claude_code
+
+result = run_claude_code(
+    prompt="Write a sorting algorithm",
+    model="qwen3-8b",
+    vllm_url="http://localhost:30001",
+)
+print(result.output)
+print(f"Tools used: {result.tool_count}")
+```
+
+## Configuration
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `VLLM_URL` | `http://localhost:30001` | vLLM server URL |
+| `VLLM_MODEL` | `qwen3-8b` | Model name (must match `--served-model-name` in vLLM) |
+| `VLLM_PORT` | `30001` | vLLM server port |
+| `CLAUDE_BARE` | `1` | Use `--bare` mode (recommended for small models) |
+
+### Why `--bare` Mode?
+
+Claude Code's default system prompt includes CLAUDE.md files, memory, hooks, LSP integration, etc. — totaling ~170K characters (~43K tokens). The `--bare` flag strips all of this, reducing the prompt to ~50K characters (~12K tokens). This is critical for models with limited context.
+
+| Mode | Prompt Size | Required Context |
+|------|:-----------:|:----------------:|
+| Default | ~43K tokens | 128K+ |
+| `--bare` | ~12K tokens | 64K+ |
+
+### Model-Specific Notes
+
+**Qwen3-8B**: Use `--tool-call-parser hermes`. The model outputs `<think>` blocks before tool calls (chain-of-thought reasoning). vLLM needs `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` to extend beyond the 40K native context.
+
+**DeepSeek**: Use `--tool-call-parser hermes` or `--tool-call-parser internlm`.
+
+**Llama 3**: Use `--tool-call-parser llama3_json`.
+
+## File Structure
+
+```
+claude-code-vllm/
+├── README.md           # This file
+├── run.sh              # Convenience wrapper script
+├── start_vllm.sh       # Start vLLM server
+├── claude_code_vllm.py # Python API
+└── examples/
+    ├── basic.sh        # Basic usage examples
+    └── with_mcp.sh     # MCP server example
+```
+
+## How It Works (Technical Details)
+
+1. **vLLM serves the Anthropic Messages API**: vLLM v0.6+ implements `/v1/messages` endpoint that speaks the same protocol as `api.anthropic.com`. This includes `tool_use` and `tool_result` message types.
+
+2. **`ANTHROPIC_BASE_URL` redirect**: Claude Code reads this env var and sends all HTTP requests to your local server instead of Anthropic's cloud.
+
+3. **Model name mapping**: `ANTHROPIC_DEFAULT_SONNET_MODEL=qwen3-8b` tells Claude Code that when it requests the "sonnet" model tier, use "qwen3-8b" as the model ID in the API call.
+
+4. **No API key needed**: `ANTHROPIC_API_KEY=dummy` satisfies Claude Code's auth check. vLLM ignores it.
+
+5. **Tool calling**: vLLM converts the model's tool call output (e.g., Hermes format `<tool_call>...</tool_call>`) into the Anthropic `tool_use` block format that Claude Code expects.
+
+## Limitations
+
+- **Context window**: Claude Code's framework overhead is ~12K-43K tokens. Small models (7B) with <64K context may not work.
+- **Tool calling quality**: Smaller models make more errors in tool call arguments compared to Claude Opus/Sonnet.
+- **No streaming thinking**: Claude Code's thinking/streaming features may not work with all models.
+- **No Anthropic features**: Features that require Anthropic's API (prompt caching, citations, etc.) won't work.
+
+## License
+
+Apache 2.0
